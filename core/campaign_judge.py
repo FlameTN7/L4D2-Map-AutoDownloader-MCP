@@ -1,8 +1,6 @@
 """phase2 战役判定（重写版）。
 
-输入 detail 字典 → 输出 (score, is_campaign, reasons, ambiguous, definitely_mod)。
-
-设计见 ARCHITECTURE.md §4.2。
+输入 detail 字典 → 输出 (score, is_campaign, reasons, ambiguous, definitely_mod, trust_level)。
 """
 from __future__ import annotations
 
@@ -30,7 +28,7 @@ MOD_DESC_KEYWORDS_STRONG = [
     "replaces the ", "replacement for", "skin mod", "skin replacer",
     "替换", "皮肤", "替换为", "model replace",
     "color correction", "colour correction", "skybox",
-    "script pack", "ai function", " survivors ai ",
+    "script pack", "ai function", "survivors ai",
     "menu background", "main menu", "replacer pack", "skybox pack",
     "weapon replace", "weapon replacer", "texture pack",
     "replaces the default", "replaces all ",
@@ -50,10 +48,10 @@ MOD_TITLE_PATTERNS = [
     r"color\s*correction",
     r"skybox",
     r"replacer",
-    r"^.*\bskin\b.*$",
+    r"\bskin\b",
     r"\bmenu\b",
     r"\bscript\b",
-    r"\b survivors? ai\b",
+    r"\bsurvivors?\s+ai\b",
 ]
 
 CHAPTER_NAME_PATTERNS = [
@@ -68,9 +66,17 @@ CHAPTER_NAME_PATTERNS = [
 
 def _tag_set(detail: dict) -> set[str]:
     raw = detail.get("tags") or []
-    if raw and isinstance(raw[0], dict):
-        return {(t.get("tag") or "").strip() for t in raw if t.get("tag")}
-    return {str(t).strip() for t in raw if t}
+    result: set[str] = set()
+    for t in raw:
+        if isinstance(t, dict):
+            val = t.get("tag")
+            if isinstance(val, dict):
+                val = val.get("tag")
+            if val:
+                result.add(str(val).strip())
+        elif t:
+            result.add(str(t).strip())
+    return result
 
 
 def _has_chapter_pattern(text: str) -> bool:
@@ -87,17 +93,33 @@ def _match_replacement_pairs(tags: set[str]) -> bool:
     return False
 
 
+def parse_size_mb(size_human: str) -> float | None:
+    """解析人类可读体积（支持 GB/GiB, MB/MiB, KB/KiB, B）为 MB。"""
+    if not size_human:
+        return None
+    s = str(size_human).strip().lower().replace(",", "")
+    m = re.match(r"^(\d+(?:\.\d+)?)\s*(gib|gb|mib|mb|kib|kb|b)?$", s)
+    if not m:
+        return None
+    val = float(m.group(1))
+    unit = m.group(2) or "mb"
+    if unit in ("gb", "gib"):
+        return round(val * 1024, 3)
+    if unit in ("mb", "mib"):
+        return round(val, 3)
+    if unit in ("kb", "kib"):
+        return round(val / 1024, 4)
+    if unit == "b":
+        return round(val / (1024 * 1024), 6)
+    return round(val, 3)
+
+
 def judge_campaign(
     detail: dict,
     in_curated_list: bool = False,
     curated_chapters: list[str] | None = None,
 ) -> dict[str, Any]:
     """对单个物品做 phase2 战役判定。
-
-    Args:
-        detail: 镜像站 /detail 接口返回的字典
-        in_curated_list: 是否在 echocn 人工策展名单中
-        curated_chapters: echocn 名单里的章节信息（如果有）
 
     Returns:
         {
@@ -106,6 +128,7 @@ def judge_campaign(
             "ambiguous": bool,
             "definitely_mod": bool,
             "confidence": "high"|"medium"|"low",
+            "trust_level": "high"|"medium"|"low"|"reject",
             "reasons": [str],
         }
     """
@@ -121,17 +144,18 @@ def judge_campaign(
     tags = _tag_set(detail)
     tag_count = len(tags)
 
-    size_mb = _parse_size_mb(file_size_human)
+    size_mb = parse_size_mb(file_size_human)
 
     # === 正向信号 ===
     if in_curated_list:
         score += 3
         reasons.append("echocn 人工策展名单命中 (+3)")
 
-    chapter_text = desc
+    # 同时检查标题、描述与策展章节列表
+    chapter_parts = [title, desc]
     if curated_chapters:
-        chapter_text = desc + " " + " ".join(curated_chapters)
-    if _has_chapter_pattern(chapter_text):
+        chapter_parts.append(" ".join(curated_chapters))
+    if _has_chapter_pattern(" ".join(chapter_parts)):
         score += 2
         reasons.append("描述/标题含章节命名模式 (+2)")
 
@@ -175,34 +199,25 @@ def judge_campaign(
         score -= 1
         reasons.append(f"描述含弱 mod 关键词且无强正信号 (-1, {weak_hits[:1]})")
 
-    title_lower_for_mod = title.lower()
     mod_title_hits = [
         p for p in MOD_TITLE_PATTERNS
-        if re.search(p, title_lower_for_mod, re.IGNORECASE)
+        if re.search(p, title_lower, re.IGNORECASE)
     ]
     if mod_title_hits:
         score -= 2
         reasons.append(f"标题命中 mod 模式 (-2, {mod_title_hits[:2]})")
 
-    if (
-        size_mb is not None
-        and size_mb < 10
-        and "Campaigns" in tags
-        and not in_curated_list
-    ):
-        score -= 2
-        reasons.append(
-            f"file_size < 10MB 且 tags 含 Campaigns 且非策展名单 (-2, {size_mb:.1f}MB)"
-        )
-
-    if (
-        size_mb is not None
-        and size_mb < 5
-        and "Campaigns" in tags
-        and not in_curated_list
-    ):
-        score -= 1
-        reasons.append(f"file_size < 5MB 且 tags 含 Campaigns (-1, {size_mb:.1f}MB)")
+    if size_mb is not None and "Campaigns" in tags and not in_curated_list:
+        if size_mb < 5:
+            score -= 3
+            reasons.append(
+                f"file_size < 5MB 且 tags 含 Campaigns 且非策展名单 (-3, {size_mb:.2f}MB)"
+            )
+        elif size_mb < 10:
+            score -= 2
+            reasons.append(
+                f"file_size < 10MB 且 tags 含 Campaigns 且非策展名单 (-2, {size_mb:.1f}MB)"
+            )
 
     if subscriptions > 5000 and favorited > 0 and favorited / subscriptions < 0.2:
         score -= 1
@@ -210,11 +225,11 @@ def judge_campaign(
             f"subscriptions 高但收藏率低 (-1, {subscriptions}/{favorited})"
         )
 
-    if not file_url:
+    if not file_url and not detail.get("is_collection"):
         score -= 1
         reasons.append("无 file_url (-1)")
 
-    # === 阈值 ===
+    # === 阈值与信任级别 ===
     is_campaign = score >= 1
     ambiguous = 1 <= score <= 2
     definitely_mod = score < -1
@@ -226,27 +241,24 @@ def judge_campaign(
     else:
         confidence = "low"
 
+    if definitely_mod or not is_campaign:
+        trust_level = "reject"
+    elif in_curated_list:
+        trust_level = "high"
+    elif score >= 3:
+        trust_level = "medium"
+    else:
+        trust_level = "low"
+
     return {
         "score": score,
         "is_campaign": is_campaign,
         "ambiguous": ambiguous,
         "definitely_mod": definitely_mod,
         "confidence": confidence,
+        "trust_level": trust_level,
         "reasons": reasons,
     }
 
 
-def _parse_size_mb(size_human: str) -> float | None:
-    if not size_human:
-        return None
-    s = size_human.strip().lower().replace(",", "")
-    try:
-        if "mb" in s:
-            return float(s.replace("mb", "").strip())
-        if "gb" in s:
-            return float(s.replace("gb", "").strip()) * 1024
-        if "kb" in s:
-            return float(s.replace("kb", "").strip()) / 1024
-        return float(s)
-    except (ValueError, TypeError):
-        return None
+_parse_size_mb = parse_size_mb

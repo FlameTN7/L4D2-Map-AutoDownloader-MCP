@@ -1,69 +1,65 @@
-# L4D2 Workshop Mirror MCP
+# AstrBot L4D2 群服地图下载插件 (`astrbot_plugin_l4d2_map`)
 
-## 由LLM驱动的一站式群服求生之路2地图下载器
+面向**同机部署（AstrBot + L4D2 服务端在同一台机器）**的一站式求生之路2创意工坊地图管理插件，支持 **`/map` 确定性指令** 与 **4 个精简 LLM Tool** 双模式运行，并针对**低上行带宽机器**优化。
 
-L4D2 工坊战役地图的 **MCP 服务器**：包含搜索、战役判定、依赖解析、一键下载、死图拦截。
-所有脏活（网络请求、判定、去重、文件校验）在 MCP 内部完成，接上支持 MCP 的机器人（如 AstrBot）后，
-用户一句"下xx地图"即可完成从找图到落盘游戏服务器全流程，并可引导LLM将地图文件传至群聊，达成全程懒人的目的。
+> 同时保留 `server.py` 作为可选 MCP 兼容入口，与 AstrBot 插件共用同一套 `core/map_service.py`。
 
-由于借助了`镜像站`，该工具还可以`拯救国内服务器的无代理网络环境`问题！
+## 核心亮点
 
-其他的说明都是AI写的，嘻嘻。
-## 特性
+- **真异步下载 + 群聊主动推送**：预检通过后秒回“开始下载”，后台线程落盘完成后主动推送群聊通知（附带 **echocn 章节名** 方便直接换图，以及 **Steam 工坊订阅链接**），彻底告别 LLM 轮询与超时。
+- **小上行带宽友好**：默认关闭自动传群文件（`upload_to_chat: false`），下完只发工坊链接避免打满上行卡死游戏服；如开启也受 `upload_max_mb` 上限保护。
+- **双模式交互**：
+  - `/map` 指令组：0 Token、秒响应，支持多候选 `/map pick 序号` 快捷选择与管理员专属运维命令。
+  - 4 个精简 LLM Tool：自然语言说“帮我下死亡小镇”“最近有什么高难度新图”“服里有死亡中心吗”即可自动调用。
+- **安全与权限防线**：
+  - 黑名单**最高优先级**（永远高于 75 天去重名单，任何参数都不可绕过），支持 `filter.json` 热重载。
+  - 普通群友受单图体积上限（默认 1500MB）、严格战役校验（拦截 Mod 与 `score <= 0` 物品）及去重限制保护；仅管理员可强下、删图、移入闲置目录、拉黑。
+  - 依赖解析仅追踪结构化 `required_items` / `children`（含 Collection 合集展开），不再把作者简介里的无关 Mod 链接灌进服务器。
+  - 下载器显式绕过 `HTTP_PROXY` 环境变量直连加速线路，先校验 `.tmp`（VPK 魔数 + header）再原子落盘，带 `{workshop_id}_` 前缀防撞名。
 
-- **一站式下载**：支持 workshop id / steam 链接 / 中文标题三种输入，自动解析依赖、自动补齐系列 Part
-- **战役判定**：phase2 多因子打分，过滤 mod/皮肤等噪音，策展名单交叉验证
-- **Part 系列识别**：兼容 `part1` / `PART-1/2` / `XXX 2/5` / `[1/5]` / `第一章` / `Chapter N` 等 10 种命名
-- **死图拦截**：Steam 已删除/私密物品自动识别并缓存（30 天 TTL），不再反复推荐和下载
-- **异步下载**：大图后台下载 + 进度轮询，群聊不阻塞
-- **去重与黑名单**：75 天去重窗口、黑名单永不可绕过
-- **数据源融合**：echocn（尼姑服的人工维护三方图列表，注意是明文传输）+ zhrradiant 创意工坊镜像站 + SteamWorkshopDownloader.io（依赖解析） + Steam 官方 API 四级数据源
+## 安装到 AstrBot（3 步）
 
-## 快速开始（3 步）
+1. 将整个项目目录放到 AstrBot 插件目录（例如 `AstrBot/data/plugins/astrbot_plugin_l4d2_map/`）：
+   ```bash
+   cp -r . /path/to/AstrBot/data/plugins/astrbot_plugin_l4d2_map
+   ```
+2. 重启 AstrBot（会自动根据 `requirements.txt` 安装依赖，也可手动 `pip install -r requirements.txt`）。
+3. 在 AstrBot WebUI → 插件管理 → `astrbot_plugin_l4d2_map` 配置项中填写：
+   - **必填**：`workshop_dir`（游戏服 `left4dead2/addons/workshop` 绝对路径）
+   - **可选**：`idle_dir`、`filter_json_path`（指向已有 `l4d2_map_filter.json` 即可无缝沿用）、`http_proxy`（国内环境用于元数据查询，VPK 下载不走此代理）
+
+## `/map` 指令一览
+
+| 指令 | 权限 | 用途 |
+|---|---|---|
+| `/map help` | 所有人 | 查看帮助 |
+| `/map get <图名\|ID\|链接>` | 所有人 | 下载地图（多候选自动暂存 3 分钟） |
+| `/map pick <序号>` | 所有人 | 选择上次搜索/候选中的第 N 个下载 |
+| `/map search <关键词>` | 所有人 | 融合搜索工坊 + 策展名单 |
+| `/map new [天数]` | 所有人 | 最近 N 天新战役（默认 7 天） |
+| `/map curated [关键词或标签]` | 所有人 | 查 echocn 人工策展名单（如 `高难度`） |
+| `/map detail <ID\|链接>` | 所有人 | 查详情、评分、可信度、章节与系列 |
+| `/map list [关键词]` | 所有人 | 查服务器已装地图与磁盘剩余空间 |
+| `/map status` | 所有人 | 查后台下载队列进度 |
+| `/map force <ID\|链接>` | 管理员 | 强下（绕过去重/Mod 拦截，黑名单不可绕过） |
+| `/map idle [文件名]` | 管理员 | 无参同步闲置目录；带参把已装图移入闲置目录并去重 |
+| `/map del <文件名或关键词>` | 管理员 | 删除服务器已装地图 |
+| `/map ban <标题\|ID>` / `unban` / `banlist` | 管理员 | 黑名单管理（热生效） |
+| `/map refresh` | 管理员 | 手动刷新 echocn 策展名单缓存 |
+
+## 注册给 LLM 的 4 个工具
+
+| 工具名 | 职责 |
+|---|---|
+| `l4d2_install_map` | 一站式预检并提交后台异步下载（下完主动推群，无需轮询） |
+| `l4d2_search_maps` | 统一找图入口（融合 `auto` / `curated` / `new` / `mirror`） |
+| `l4d2_get_map_detail` | 单图详情、战役评分、可信度与章节 |
+| `l4d2_server_maps` | 只读查询服务器已装地图、磁盘剩余空间与下载队列 |
+
+## 运行测试
 
 ```bash
-# 1. 安装
-python3 -m venv .venv && source .venv/bin/activate
-pip install -e .
-
-# 2. 配置（模板见 config.example.json，字段说明见 DEPLOYMENT.md §3.3）
-cp config.example.json config.json
-# 编辑 config.json：workshop_dir / filter_json_path / http_proxy 必填
-
-# 3. 接入 AstrBot（MCP 配置模板见 DEPLOYMENT.md §3.5）
+python3 -m unittest discover -s tests -p "test_v4_*.py" -v
+# 安装 pytest 后也可运行全量测试：
+pytest -q
 ```
-
-启动验证：`python3 server.py`（stdio 模式，日志出现 `L4D2 Workshop Mirror MCP starting` 即正常）。
-
-## 文档导航
-
-| 文档 | 读者 | 内容 |
-|---|---|---|
-| **README.md**（本文档） | 所有人 | 项目简介、快速开始、文档导航 |
-| **DEPLOYMENT.md** | 部署/运维者 | 安装、配置格式约定、AstrBot 接入、升级、排障 |
-| **ARCHITECTURE.md** | 开发者 | 架构设计、数据源、判定规则、决策记录 |
-| **skills/l4d2-workshop-mirror/SKILL.md** | LLM（可选但不建议，如果你依赖LLM自动部署可考虑） | LLM 使用说明书：工具指令、决策规则、回复纪律。需要 AstrBot skill 形态时可整体拷贝到 `astrbot/data/skills/` |
-| **examples/** | 部署者 | 各 JSON 配置/数据文件的格式模板 |
-
-## 工具总览（11 个）
-
-| 工具 | 用途 |
-|---|---|
-| `install_campaign` | 一站式下载（id / 链接 / 标题，可选异步） |
-| `resolve_map` | 标题解析为候选（不下载） |
-| `get_download_job` | 异步下载进度轮询 |
-| `search_campaigns` | 搜索战役（自动过滤 mod/黑名单/去重/死图） |
-| `get_map_detail` | 单图详情 + 战役判定 |
-| `check_eligibility` | 下载前预检（黑名单/去重/死图，零网络） |
-| `find_series_parts` | 系列 Part 识别 |
-| `list_new_campaigns` | 最近 N 天新战役 |
-| `query_curated_list` | 查 三方列表名单（模糊/繁简） |
-| `refresh_curated_list` | 手动同步最新三方列表缓存 |
-| `sync_idle_folder` | 闲置目录同步到去重名单 |
-
-## 环境要求
-
-- Python ≥ 3.10（3.14 测试通过）
-- 网络：元数据查询走 HTTP 代理；vpk 下载走内置加速线路
-- 可选：Steam Web API key（死图确认、三级回退兜底，无 key 也能运行）
-

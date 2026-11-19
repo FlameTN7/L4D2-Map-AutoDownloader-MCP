@@ -1,25 +1,21 @@
-"""echocn 人工策展名单缓存（启动加载 + 每日刷新）。
-
-设计见 ARCHITECTURE.md §4.3。
-"""
+"""echocn 人工策展名单缓存（启动非阻塞加载 + 每日刷新）。"""
 from __future__ import annotations
 
 import hashlib
 import json
 import logging
+import os
 import re
 import threading
-import time
 from datetime import datetime
 from difflib import SequenceMatcher
-from pathlib import Path
 from typing import Optional
-from urllib.parse import urlparse
 
 import requests
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, Comment
 
 from config import Config
+from core.campaign_judge import parse_size_mb
 
 logger = logging.getLogger(__name__)
 
@@ -33,25 +29,44 @@ except ImportError:
         return (s or "").lower().strip()
 
 
-# 模糊匹配阈值：低于此相似度的标题不算命中。
-# 0.6 实测校准：排除 "死亡小镇"↔"死亡之地"（0.5，会误下错图），
-# 保留 "Korkiri"↔"Korkiri Forest"（0.67）这类拼写纠错。
 FUZZY_SCORE_MIN = 0.6
+WORKSHOP_ID_RE = re.compile(r"[?&]id=(\d+)")
 
 
-WORKSHOP_ID_RE = re.compile(r"id=(\d+)")
+def _field_similarity(kw: str, field_text: str) -> float:
+    """计算关键词与字段相似度，防极短字段靠 `field in kw` 拿到 1.0 满分。"""
+    if not kw or not field_text:
+        return 0.0
+    if kw == field_text:
+        return 1.0
+    if kw in field_text:
+        # 关键词是字段的子串：根据覆盖度微调，但保持高分（>= 0.85）
+        ratio = len(kw) / len(field_text)
+        return round(0.85 + 0.15 * min(1.0, ratio), 3)
+    if field_text in kw and len(field_text) >= 4 and (len(field_text) / len(kw)) >= 0.5:
+        ratio = len(field_text) / len(kw)
+        return round(0.85 + 0.15 * min(1.0, ratio), 3)
+    return round(SequenceMatcher(None, kw, field_text).ratio(), 3)
 
 
 class CuratedEntry:
     __slots__ = (
         "title_zh", "title_original", "version", "workshop_id",
         "link_type", "link_url", "uploaded_at", "uploader",
-        "file_size_human", "tags", "chapters",
+        "file_size_human", "file_size_mb", "tags", "chapters",
     )
 
     def __init__(self, **kwargs):
         for k in self.__slots__:
-            setattr(self, k, kwargs.get(k, ""))
+            if k in ("tags", "chapters"):
+                setattr(self, k, list(kwargs.get(k) or []))
+            elif k == "file_size_mb":
+                val = kwargs.get(k)
+                if val is None and kwargs.get("file_size_human"):
+                    val = parse_size_mb(str(kwargs.get("file_size_human")))
+                setattr(self, k, val)
+            else:
+                setattr(self, k, kwargs.get(k, ""))
 
     def to_dict(self) -> dict:
         return {k: getattr(self, k) for k in self.__slots__}
@@ -66,11 +81,26 @@ class CuratedStore:
         self._stop_event = threading.Event()
         self._refresh_thread: Optional[threading.Thread] = None
 
-    def start(self, force_refresh: bool = False) -> None:
-        if self._load_cache() and not force_refresh:
+    def start(self, force_refresh: bool = False, blocking: bool = False) -> None:
+        """启动加载。默认非阻塞，避免首次拉取卡死插件初始化或 MCP 握手。"""
+        loaded = self._load_cache()
+        if loaded and not force_refresh:
             self._schedule_refresh()
             return
-        self.refresh_blocking()
+        if blocking:
+            self.refresh_blocking()
+            self._schedule_refresh()
+            return
+
+        def _initial_fetch() -> None:
+            try:
+                self.refresh_blocking()
+            except Exception as e:
+                logger.warning(f"initial curated refresh failed: {e}")
+
+        threading.Thread(
+            target=_initial_fetch, name="curated-init", daemon=True
+        ).start()
         self._schedule_refresh()
 
     def stop(self) -> None:
@@ -79,27 +109,27 @@ class CuratedStore:
     def _load_cache(self) -> bool:
         cache_path = self.cfg.curated_cache_path()
         meta_path = self.cfg.curated_meta_path()
-        if not cache_path.exists() or not meta_path.exists():
+        if not cache_path.is_file() or not meta_path.is_file():
             return False
         try:
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            entries = [
+                CuratedEntry(**e)
+                for e in json.loads(cache_path.read_text(encoding="utf-8"))
+            ]
+            with self._lock:
+                self._entries = entries
+                self._meta = meta
             last = meta.get("last_fetch", "")
             if last:
                 last_dt = datetime.fromisoformat(last)
                 age_hours = (datetime.now() - last_dt).total_seconds() / 3600
                 if age_hours > self.cfg.curated_refresh_interval_hours * 2:
                     logger.info(
-                        f"Curated cache stale ({age_hours:.1f}h), will refresh"
+                        f"Curated cache stale ({age_hours:.1f}h), loaded old cache and will refresh"
                     )
                     return False
-            self._entries = [
-                CuratedEntry(**e)
-                for e in json.loads(cache_path.read_text(encoding="utf-8"))
-            ]
-            self._meta = meta
-            logger.info(
-                f"Curated cache loaded: {len(self._entries)} entries"
-            )
+            logger.info(f"Curated cache loaded: {len(entries)} entries")
             return True
         except Exception as e:
             logger.warning(f"Curated cache load failed: {e}")
@@ -109,39 +139,40 @@ class CuratedStore:
         try:
             html = self._fetch_html()
             entries = self._parse_html(html)
+            serialized = [e.to_dict() for e in entries]
             sha = hashlib.sha256(
-                json.dumps([e.to_dict() for e in entries],
-                           ensure_ascii=False,
-                           sort_keys=True).encode("utf-8")
+                json.dumps(
+                    serialized, ensure_ascii=False, sort_keys=True
+                ).encode("utf-8")
             ).hexdigest()
+            meta = {
+                "last_fetch": datetime.now().isoformat(timespec="seconds"),
+                "sha256": sha,
+                "total": len(entries),
+            }
             with self._lock:
                 self._entries = entries
-                self._meta = {
-                    "last_fetch": datetime.now().isoformat(timespec="seconds"),
-                    "sha256": sha,
-                    "total": len(entries),
-                }
-            self._save_cache()
+                self._meta = meta
+                self._save_cache_locked(serialized, meta)
             logger.info(
                 f"Curated list refreshed: {len(entries)} entries, sha={sha[:8]}"
             )
-            return self._meta.copy()
+            return dict(meta)
         except Exception as e:
             logger.error(f"Curated refresh failed: {e}")
-            return {
-                "last_fetch": self._meta.get("last_fetch", ""),
-                "sha256": self._meta.get("sha256", ""),
-                "total": len(self._entries),
-                "error": str(e),
-            }
+            with self._lock:
+                return {
+                    "last_fetch": self._meta.get("last_fetch", ""),
+                    "sha256": self._meta.get("sha256", ""),
+                    "total": len(self._entries),
+                    "error": str(e),
+                }
 
     def _fetch_html(self) -> str:
         session = requests.Session()
         if self.cfg.proxies:
             session.proxies.update(self.cfg.proxies)
-        session.headers.update(
-            {"User-Agent": "Mozilla/5.0 l4d2-mcp/0.1"}
-        )
+        session.headers.update({"User-Agent": "Mozilla/5.0 l4d2-map/0.4"})
         r = session.get(
             self.cfg.echocn_url, timeout=self.cfg.request_timeout_seconds
         )
@@ -168,10 +199,8 @@ class CuratedStore:
             return None
 
         title_zh = cells[1].get_text(strip=True) if len(cells) > 1 else ""
-        title_original = ""
-        if len(cells) > 2:
-            name_cell = cells[2]
-            title_original = name_cell.get_text(strip=True)
+        title_original = cells[2].get_text(strip=True) if len(cells) > 2 else ""
+        version = cells[3].get_text(strip=True) if len(cells) > 3 else ""
 
         link = ""
         link_type = "none"
@@ -195,8 +224,9 @@ class CuratedStore:
         uploaded_at = cells[5].get_text(strip=True) if len(cells) > 5 else ""
         uploader = cells[6].get_text(strip=True) if len(cells) > 6 else ""
 
+        # 精确读取 HTML Comment 中的文件大小，不再误抓正文文本
         file_size_human = ""
-        for comment in row.find_all(string=lambda t: isinstance(t, type(row.find(string=True)))):
+        for comment in row.find_all(string=lambda t: isinstance(t, Comment)):
             txt = str(comment).strip()
             m = re.search(r"(\d+(?:\.\d+)?\s*(?:Mb|Gb|Kb))", txt, re.IGNORECASE)
             if m:
@@ -225,31 +255,40 @@ class CuratedStore:
         return CuratedEntry(
             title_zh=title_zh,
             title_original=title_original,
+            version=version,
             link_type=link_type,
             link_url=link,
             workshop_id=workshop_id,
             uploaded_at=uploaded_at,
             uploader=uploader,
             file_size_human=file_size_human,
+            file_size_mb=parse_size_mb(file_size_human),
             tags=tags,
             chapters=chapters,
         )
 
-    def _save_cache(self) -> None:
-        self.cfg.curated_cache_path().write_text(
-            json.dumps(
-                [e.to_dict() for e in self._entries],
-                ensure_ascii=False,
-                indent=2,
-            ),
+    def _save_cache_locked(self, serialized: list[dict], meta: dict) -> None:
+        cache_path = self.cfg.curated_cache_path()
+        meta_path = self.cfg.curated_meta_path()
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+
+        cache_tmp = cache_path.with_suffix(".tmp")
+        cache_tmp.write_text(
+            json.dumps(serialized, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
-        self.cfg.curated_meta_path().write_text(
-            json.dumps(self._meta, ensure_ascii=False, indent=2),
+        os.replace(cache_tmp, cache_path)
+
+        meta_tmp = meta_path.with_suffix(".tmp")
+        meta_tmp.write_text(
+            json.dumps(meta, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
+        os.replace(meta_tmp, meta_path)
 
     def _schedule_refresh(self) -> None:
+        if self._refresh_thread and self._refresh_thread.is_alive():
+            return
         interval = self.cfg.curated_refresh_interval_hours * 3600
 
         def _loop():
@@ -264,31 +303,42 @@ class CuratedStore:
         )
         self._refresh_thread.start()
 
-    def fuzzy_search(self, keyword: str, limit: int = 20) -> list[tuple["CuratedEntry", float]]:
-        """模糊搜索，返回 [(entry, score)] 按相似度降序。供标题解析链使用。"""
+    def fuzzy_search(
+        self,
+        keyword: str,
+        limit: int = 20,
+        tag: str = "",
+    ) -> list[tuple["CuratedEntry", float]]:
+        """模糊搜索，返回 [(entry, score)] 按相似度降序。先过滤 tag 再截断 limit。"""
         kw = _norm_text(keyword)
         if not kw:
             return []
+        tag_l = (tag or "").lower().strip()
         with self._lock:
             entries = list(self._entries)
 
         def _fuzzy_score(e: CuratedEntry) -> float:
-            fields = [
+            title_fields = [
                 _norm_text(e.title_zh),
                 _norm_text(e.title_original),
-                " ".join(_norm_text(c) for c in e.chapters),
             ]
-            for f in fields:
-                if not f:
-                    continue  # 空字段 "" 是任意字符串的子串，必须跳过
-                if kw in f or f in kw:
-                    return 1.0
-            return max(
-                SequenceMatcher(None, kw, f).ratio() for f in fields if f
-            ) if any(fields) else 0.0
+            best = max(
+                (_field_similarity(kw, f) for f in title_fields if f),
+                default=0.0,
+            )
+            # 章节仅做精确包含匹配，避免短章节名误拉高无关地图分数
+            if best < FUZZY_SCORE_MIN and len(kw) >= 4 and e.chapters:
+                for ch in e.chapters:
+                    ch_norm = _norm_text(ch)
+                    if ch_norm and kw in ch_norm:
+                        best = max(best, 0.75)
+                        break
+            return best
 
-        scored = []
+        scored: list[tuple[CuratedEntry, float]] = []
         for e in entries:
+            if tag_l and not any(t.lower() == tag_l for t in e.tags):
+                continue
             s = _fuzzy_score(e)
             if s >= FUZZY_SCORE_MIN:
                 scored.append((e, s))
@@ -301,42 +351,28 @@ class CuratedStore:
         tag: str = "",
         limit: int = 20,
     ) -> tuple[list[dict], str]:
-        """查询策展名单。keyword 为空时全部；非空时精确子串优先，模糊匹配兜底。"""
+        """查询策展名单。"""
         with self._lock:
             meta_fetch = self._meta.get("last_fetch", "")
 
         tag_l = (tag or "").lower().strip()
         if keyword:
-            entries = [
-                e
-                for e, _ in self.fuzzy_search(keyword, limit=limit)
-                if (not tag_l) or any(t.lower() == tag_l for t in e.tags)
-            ]
-            return (
-                [e.to_dict() for e in entries[:limit]],
-                meta_fetch,
-            )
-
-        def _match(e: CuratedEntry) -> bool:
-            if tag_l:
-                return any(t.lower() == tag_l for t in e.tags)
-            return True
+            pairs = self.fuzzy_search(keyword, limit=limit, tag=tag_l)
+            return ([e.to_dict() for e, _ in pairs], meta_fetch)
 
         with self._lock:
-            filtered = [e for e in self._entries if _match(e)]
-        filtered.sort(
-            key=lambda e: e.uploaded_at or "",
-            reverse=True,
-        )
-        return (
-            [e.to_dict() for e in filtered[:limit]],
-            meta_fetch,
-        )
+            filtered = [
+                e
+                for e in self._entries
+                if (not tag_l) or any(t.lower() == tag_l for t in e.tags)
+            ]
+        filtered.sort(key=lambda e: e.uploaded_at or "", reverse=True)
+        return ([e.to_dict() for e in filtered[:limit]], meta_fetch)
 
     def find_by_workshop_id(self, workshop_id: str) -> Optional[CuratedEntry]:
         if not workshop_id:
             return None
-        wid = str(workshop_id)
+        wid = str(workshop_id).strip()
         with self._lock:
             for e in self._entries:
                 if e.workshop_id == wid:
@@ -346,21 +382,21 @@ class CuratedStore:
     def find_by_title(self, title: str) -> Optional[CuratedEntry]:
         if not title:
             return None
-        target = title.lower().strip()
+        target = _norm_text(title)
         with self._lock:
-            for e in self._entries:
-                if (
-                    e.title_zh.lower() == target
-                    or e.title_original.lower() == target
-                ):
-                    return e
-        with self._lock:
-            for e in self._entries:
-                if (
-                    target in e.title_zh.lower()
-                    or target in e.title_original.lower()
-                ):
-                    return e
+            entries = list(self._entries)
+        for e in entries:
+            if (
+                _norm_text(e.title_zh) == target
+                or _norm_text(e.title_original) == target
+            ):
+                return e
+        for e in entries:
+            if (
+                target in _norm_text(e.title_zh)
+                or target in _norm_text(e.title_original)
+            ):
+                return e
         return None
 
     def stats(self) -> dict:

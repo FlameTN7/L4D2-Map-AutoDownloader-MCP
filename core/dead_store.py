@@ -1,12 +1,9 @@
-"""死图缓存：镜像站/Steam 确认不可用的工坊物品。
-
-设计见生产反馈（2026-08）：镜像站索引陈旧，部分物品在 Steam 只剩空壳，
-反复推荐/请求是浪费。缓存到 data/dead_maps.json，TTL 30 天防 Steam 恢复。
-"""
+"""死图缓存：镜像站/Steam 确认不可用的工坊物品（TTL 30 天）。"""
 from __future__ import annotations
 
 import json
 import logging
+import os
 import threading
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -28,7 +25,7 @@ class DeadStore:
 
     def _load(self) -> None:
         try:
-            if self.path.exists():
+            if self.path.is_file():
                 self._cache = json.loads(
                     self.path.read_text(encoding="utf-8")
                 )
@@ -43,7 +40,7 @@ class DeadStore:
                 json.dumps(self._cache, ensure_ascii=False, indent=2),
                 encoding="utf-8",
             )
-            tmp.replace(self.path)
+            os.replace(tmp, self.path)
         except Exception as e:
             logger.warning(f"dead cache save failed: {e}")
 
@@ -70,3 +67,10 @@ class DeadStore:
                 "reason": reason,
             }
             self._save()
+
+    def unmark_dead(self, workshop_id: str) -> bool:
+        with self._lock:
+            removed = self._cache.pop(str(workshop_id), None) is not None
+            if removed:
+                self._save()
+            return removed

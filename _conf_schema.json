@@ -1,0 +1,106 @@
+{
+  "workshop_dir": {
+    "description": "L4D2 服务端 addons/workshop 目录绝对路径（必填，VPK 落盘目录）",
+    "type": "string",
+    "default": "",
+    "hint": "例如 /home/flametn7/server/game/l4d2/left4dead2/addons/workshop"
+  },
+  "idle_dir": {
+    "description": "闲置地图目录路径（可选，已玩完的图挪入此目录后自动进入 75 天去重）",
+    "type": "string",
+    "default": "",
+    "hint": "留空则禁用闲置目录同步"
+  },
+  "filter_json_path": {
+    "description": "黑名单与 75 天去重文件路径（留空默认存在插件 data 目录）",
+    "type": "string",
+    "default": "",
+    "hint": "如已有旧版 l4d2_map_filter.json，直接填绝对路径即可无缝沿用"
+  },
+  "http_proxy": {
+    "description": "元数据查询代理（镜像站/SWD/echocn/Steam 用；VPK 下载不走此代理）",
+    "type": "string",
+    "default": "",
+    "hint": "例如 http://127.0.0.1:10808，国内直连不通时填写"
+  },
+  "steam_api_key": {
+    "description": "Steam Web API Key（可选，留空也可调用 Steam 公开详情接口）",
+    "type": "string",
+    "default": ""
+  },
+  "steam_api_key_path": {
+    "description": "Steam API Key JSON 文件路径（可选，与上一项二选一）",
+    "type": "string",
+    "default": ""
+  },
+  "download_proxies": {
+    "description": "VPK 下载加速线路（每行一个，按序尝试，均失败后直连重试）",
+    "type": "text",
+    "default": "https://accelerator.zhrradiantcos.top\nhttps://la2-accelerator.zhrradiantcos.top\nhttps://la-accelerator.zhrradiantcos.top"
+  },
+  "max_download_mb": {
+    "description": "普通群友单图下载体积上限（MB，0 表示不限，防止恶意大包撑爆磁盘）",
+    "type": "int",
+    "default": 1500
+  },
+  "upload_to_chat": {
+    "description": "下载完成后是否尝试上传 VPK 到群文件（小上行机器强烈建议保持关闭，改为发工坊链接）",
+    "type": "bool",
+    "default": false
+  },
+  "upload_max_mb": {
+    "description": "开启群文件上传时的单文件体积上限（MB，超限则只发工坊链接保护上行带宽）",
+    "type": "int",
+    "default": 50
+  },
+  "dedup_days": {
+    "description": "去重冷却天数（期间重复下载会拦截提示）",
+    "type": "int",
+    "default": 75
+  },
+  "allow_non_admin_force": {
+    "description": "是否允许普通群友强下 75 天去重期内的地图（默认仅管理员允许）",
+    "type": "bool",
+    "default": false
+  },
+  "allow_non_admin_mod": {
+    "description": "是否允许普通群友关闭严格校验强下 Mod/低分物品（默认仅管理员允许）",
+    "type": "bool",
+    "default": false
+  },
+  "max_concurrent_downloads": {
+    "description": "后台最大并发下载任务数",
+    "type": "int",
+    "default": 2
+  },
+  "request_timeout_seconds": {
+    "description": "元数据 HTTP 请求超时（秒）",
+    "type": "int",
+    "default": 30
+  },
+  "download_timeout_seconds": {
+    "description": "单个 VPK 文件下载超时（秒）",
+    "type": "int",
+    "default": 600
+  },
+  "curated_refresh_interval_hours": {
+    "description": "echocn 人工策展名单自动刷新周期（小时）",
+    "type": "int",
+    "default": 24
+  },
+  "mirror_base": {
+    "description": "工坊镜像站 API 地址",
+    "type": "string",
+    "default": "https://zhrradiant.com/wp-json/l4d2-workshop/v1"
+  },
+  "swd_base": {
+    "description": "SteamWorkshopDownloader 备用依赖源地址",
+    "type": "string",
+    "default": "https://steamworkshopdownloader.io"
+  },
+  "echocn_url": {
+    "description": "echocn 人工策展面板地址",
+    "type": "string",
+    "default": "http://blog.echocn.cn:8090/"
+  }
+}

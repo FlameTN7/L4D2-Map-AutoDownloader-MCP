@@ -1,25 +1,22 @@
 """Part 系列命名识别（纯函数）。
 
 输入标题/描述 → 输出 {is_series, base_name, current, total}。
-
-设计见 ARCHITECTURE.md §4.1.4。
 """
 from __future__ import annotations
 
 import re
 
 # 注意：part 前缀用 (?<![a-z]) 而非 \b——"hehe23_part1"、"V1.3Part 1" 这类
-# 数字/下划线紧贴 part 的常见命名在 \b 下没有词边界，会被漏判（实测复现）。
+# 数字/下划线紧贴 part 的常见命名在 \b 下没有词边界，会被漏判。
 # (?<![a-z]) 在 re.IGNORECASE 下同时挡掉 "depart" 等单词内误匹配。
 #
-# 裸 "n/m"（bare_n_of_m）必须放在所有带括号/带 part 字样的模式之后，
-# 且依赖 detect_series 里的数值校验（total<=10、current<=total、base 非空），
-# 防止 "2026/07/31" 这类日期和空 base 的误判。
+# part_n_of_m 仅允许 "/" 或 "of" 作为分隔符，防止 "Part 1 5 Chapters" 误判为 1/5。
 SERIES_PATTERNS = [
-    (r"(?<![a-z])part\s*[_\-]?\s*(\d+)\s*(?:/|of|\s)\s*(\d+)\b", "part_n_of_m"),
-    (r"(?<![a-z])part\s*[_\-]?\s*(\d+)(?!\d)(?!\s*(?:/|of))", "part_n"),
+    (r"(?<![a-z])part\s*[_\-]?\s*(\d+)\s*(?:/|\bof\b)\s*(\d+)\b", "part_n_of_m"),
+    (r"(?<![a-z])part\s*[_\-]?\s*(\d+)(?!\d)(?!\s*(?:/|\bof\b))", "part_n"),
     (r"\[(\d+)\s*/\s*(\d+)\]", "bracket_n_of_m"),
     (r"\((\d+)\s*/\s*(\d+)\)", "paren_n_of_m"),
+    (r"（(\d+)\s*/\s*(\d+)）", "paren_n_of_m"),
     (r"第\s*([一二三四五六七八九十\d]+)\s*[部分]", "cn_part"),
     (r"第\s*([一二三四五六七八九十\d]+)\s*章", "cn_chapter"),
     (r"(?<![a-z])chapter\s*(\d+)\b", "en_chapter"),
@@ -28,7 +25,6 @@ SERIES_PATTERNS = [
     (r"(?<![\d./])(\d+)\s+of\s+(\d+)\b", "bare_n_of_m"),
 ]
 
-# 数值校验：part 总数上限（工坊系列实测最大 5，放宽到 10 防误判日期/比分）
 MAX_TOTAL_PARTS = 10
 
 CN_NUM_MAP = {
@@ -54,8 +50,8 @@ def _cn_to_int(s: str) -> int:
 def _strip_part_suffix(title: str, matched_span: tuple[int, int]) -> str:
     base = title[: matched_span[0]].rstrip()
     base = re.sub(r"[\s\-_]+$", "", base)
-    base = re.sub(r"[\(\[\{（【][^\)\]\}】]*$", "", base)
-    return base or title
+    base = re.sub(r"[\(\[\{（【][^\)\]\}）】]*$", "", base)
+    return base.strip() or title
 
 
 def _validate_n_of_m(current: int, total: int) -> bool:
@@ -82,17 +78,7 @@ def share_version_token(a: str, b: str) -> bool:
 
 
 def detect_series(title: str, description: str = "") -> dict:
-    """识别标题中的 Part 系列。
-
-    Returns:
-        {
-            "is_series": bool,
-            "base_name": str,        # 去掉 Part 后缀的基础名
-            "current": int | None,   # 当前是第几 Part
-            "total": int | None,     # 总 Part 数（无法判断则 None）
-            "pattern": str | None,   # 命中的模式名
-        }
-    """
+    """识别标题中的 Part 系列。"""
     if not title:
         return _empty_result()
 
@@ -107,11 +93,15 @@ def detect_series(title: str, description: str = "") -> dict:
             total = int(groups[1])
             if not _validate_n_of_m(current, total):
                 continue
-        elif name == "cn_part" or name == "cn_chapter":
+        elif name in ("cn_part", "cn_chapter"):
             current = _cn_to_int(groups[0])
+            if current <= 0:
+                continue
             total = None
         else:
             current = int(groups[0])
+            if current <= 0:
+                continue
             total = None
 
         base_name = _strip_part_suffix(title, m.span())
@@ -132,8 +122,9 @@ def detect_series(title: str, description: str = "") -> dict:
 def titles_share_base(a: str, b: str, fuzzy: bool = True) -> bool:
     """两个标题是否属于同一系列（base_name 相同）。
 
-    前缀模糊阈值为 0.75 且绝对长度 ≥6：实测 "hehe23"↔"hehe30"（共享 4 字符，
-    比例 0.67）会误配成同一系列，必须排除；"Death Valley" 类前缀保留。
+    防误配：
+    - "hehe23"↔"hehe30"（共享前缀 < 6 或 < 75%）排除
+    - 短串子串包含（如 "死亡" vs "死亡小镇"）需满足长度 >= 4 且比例 >= 0.7
     """
     sa = detect_series(a)
     sb = detect_series(b)
@@ -143,11 +134,14 @@ def titles_share_base(a: str, b: str, fuzzy: bool = True) -> bool:
         return True
     if not fuzzy:
         return False
-    ba = sa["base_name"].lower()
-    bb = sb["base_name"].lower()
+    ba = sa["base_name"].lower().strip()
+    bb = sb["base_name"].lower().strip()
     if not ba or not bb:
         return False
-    if ba in bb or bb in ba:
+    if ba == bb:
+        return True
+    shorter, longer = (ba, bb) if len(ba) <= len(bb) else (bb, ba)
+    if shorter in longer and len(shorter) >= 4 and (len(shorter) / len(longer)) >= 0.7:
         return True
     prefix_len = 0
     for i in range(min(len(ba), len(bb))):

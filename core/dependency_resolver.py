@@ -1,6 +1,9 @@
-"""依赖解析（正向 + 反向）。
+"""依赖解析（正向 + 反向）与系列 Part 识别。
 
-设计见 ARCHITECTURE.md §4.1.2 三路融合策略。
+修复要点：
+1. resolve_dependencies 默认不把简介(description)里的无关 Steam 链接当强依赖递归下载
+2. 支持场景 A（Collection 合集，即使标题不含 Part N 也能正确展开 children_ids）
+3. aggressive=False 时跳过耗时的 /user-files 反向遍历
 """
 from __future__ import annotations
 
@@ -14,7 +17,8 @@ from core import series_detector
 logger = logging.getLogger(__name__)
 
 STEAM_LINK_RE = re.compile(
-    r"steamcommunity\.com/sharedfiles/filedetails/\?id=(\d+)", re.IGNORECASE
+    r"steamcommunity\.com/(?:sharedfiles|workshop)/filedetails/\?[^\s\"'<>]*?\bid=(\d+)",
+    re.IGNORECASE,
 )
 
 
@@ -32,31 +36,45 @@ def _extract_required_ids(detail: dict) -> list[str]:
 
 def _extract_children_ids(detail: dict) -> list[str]:
     ids: list[str] = []
+    seen: set[str] = set()
     for c in detail.get("children") or []:
         cid = c.get("publishedfileid") or c.get("id")
         if cid:
-            ids.append(str(cid))
+            s = str(cid)
+            if s not in seen:
+                seen.add(s)
+                ids.append(s)
     for cid in detail.get("children_ids") or []:
         if cid:
-            ids.append(str(cid))
+            s = str(cid)
+            if s not in seen:
+                seen.add(s)
+                ids.append(s)
     return ids
 
 
 def _extract_description_links(detail: dict) -> list[str]:
     desc = detail.get("description") or ""
-    return [m.group(1) for m in STEAM_LINK_RE.finditer(desc)]
+    seen: set[str] = set()
+    out: list[str] = []
+    for m in STEAM_LINK_RE.finditer(desc):
+        wid = m.group(1)
+        if wid not in seen:
+            seen.add(wid)
+            out.append(wid)
+    return out
 
 
 def resolve_dependencies(
     api: ApiClient,
     workshop_id: str,
     max_depth: int = 2,
+    include_description_links: bool = False,
 ) -> dict[str, dict]:
-    """正向递归解析依赖。
+    """正向递归解析结构化依赖（required_items + children）。
 
-    Returns:
-        {workshop_id: {"title": str, "file_url": str, "depth": int,
-                       "is_dependency": bool, "source": str}}
+    默认不追踪 description 中的任意链接，防止作者在简介里贴的“我的其他图/推荐皮肤”
+    被误当成强依赖自动灌入服务器。
     """
     visited: dict[str, dict] = {}
 
@@ -78,15 +96,19 @@ def resolve_dependencies(
             "is_dependency": depth > 0,
             "source": "forward",
         }
-        dep_ids = set(
-            _extract_required_ids(detail)
-            + _extract_children_ids(detail)
-            + _extract_description_links(detail)
+        dep_ids = list(
+            dict.fromkeys(
+                _extract_required_ids(detail) + _extract_children_ids(detail)
+            )
         )
+        if include_description_links and depth == 0:
+            for link_id in _extract_description_links(detail):
+                if link_id not in dep_ids:
+                    dep_ids.append(link_id)
         for dep_id in dep_ids:
             _walk(dep_id, depth + 1)
 
-    _walk(workshop_id, 0)
+    _walk(str(workshop_id), 0)
     return visited
 
 
@@ -94,16 +116,21 @@ def resolve_dependencies_union(
     api: ApiClient,
     roots: list[str],
     max_depth: int = 2,
+    include_description_links: bool = False,
 ) -> dict[str, dict]:
-    """从多个根 id 并集解析依赖（E-1：入口 id + 全部发现的 part id）。
-
-    场景 B 的补齐：只有 part1 标了 required_items，用户从 part2/n 出发时，
-    若只从入口解析会漏掉 part1 声明的依赖。每个根独立递归后合并。
-    """
+    """从多个根 id 并集解析依赖（入口 id + 全部发现的 part id）。"""
     merged: dict[str, dict] = {}
     for root in roots:
         try:
-            merged.update(resolve_dependencies(api, root, max_depth=max_depth))
+            sub = resolve_dependencies(
+                api,
+                root,
+                max_depth=max_depth,
+                include_description_links=include_description_links,
+            )
+            for wid, info in sub.items():
+                if wid not in merged or info["depth"] < merged[wid]["depth"]:
+                    merged[wid] = info
         except Exception as e:
             logger.warning(f"resolve_dependencies root {root} failed: {e}")
     return merged
@@ -114,18 +141,8 @@ def find_series_parts(
     workshop_id: str,
     aggressive: bool = True,
 ) -> dict[str, Any]:
-    """识别系列 Part。三路融合。
-
-    Returns:
-        {
-            "is_series": bool,
-            "base_name": str,
-            "total_parts": int | None,
-            "parts": [{"n": int, "workshop_id": str, "title": str, "source": str}],
-            "confidence": "high"|"medium"|"low",
-            "current_part": int | None,
-        }
-    """
+    """识别系列 Part。三路融合（Collection / 正向依赖与同系列描述链接 / 作者反查）。"""
+    workshop_id = str(workshop_id)
     try:
         detail = api.get_detail_with_fallback(workshop_id)
     except Exception as e:
@@ -135,9 +152,42 @@ def find_series_parts(
         return _empty_series(workshop_id)
 
     title = detail.get("title", "")
+    is_collection = bool(detail.get("is_collection"))
     series = series_detector.detect_series(title, detail.get("description") or "")
 
     parts_by_id: dict[str, dict] = {}
+
+    # 场景 A：Steam Collection 合集，直接展开 children_ids（不要求合集标题含 Part）
+    if is_collection:
+        child_ids = _extract_children_ids(detail)
+        for idx, cid in enumerate(child_ids, start=1):
+            if cid == workshop_id or cid in parts_by_id:
+                continue
+            try:
+                sub = api.get_detail_with_fallback(cid)
+            except Exception:
+                continue
+            if not sub:
+                continue
+            sub_title = sub.get("title", "")
+            sub_series = series_detector.detect_series(sub_title)
+            parts_by_id[cid] = {
+                "n": sub_series.get("current") or idx,
+                "workshop_id": cid,
+                "title": sub_title,
+                "source": "collection",
+            }
+        if parts_by_id:
+            parts_list = sorted(parts_by_id.values(), key=lambda p: p.get("n") or 999)
+            return {
+                "is_series": True,
+                "is_collection": True,
+                "base_name": title,
+                "total_parts": len(parts_list),
+                "parts": parts_list,
+                "confidence": "high",
+                "current_part": None,
+            }
 
     if series["is_series"]:
         parts_by_id[workshop_id] = {
@@ -147,13 +197,13 @@ def find_series_parts(
             "source": "inferred",
         }
 
+    # 路径 1：正向依赖（required_items + 同系列 description 链接）
     forward_ids: list[str] = []
-    if detail.get("is_collection"):
-        forward_ids.extend(_extract_children_ids(detail))
-    # 正向路径必须包含 required_items（场景 B：Part 1 标了依赖 [P2,P3,P4]）
-    forward_ids.extend(_extract_required_ids(detail))
-    desc_ids = _extract_description_links(detail)
-    for did in desc_ids:
+    for rid in _extract_required_ids(detail):
+        if rid not in forward_ids:
+            forward_ids.append(rid)
+    desc_id_set = set(_extract_description_links(detail))
+    for did in desc_id_set:
         if did not in forward_ids:
             forward_ids.append(did)
 
@@ -174,32 +224,28 @@ def find_series_parts(
             "n": sub_series.get("current") or (len(parts_by_id) + 1),
             "workshop_id": fid,
             "title": sub_title,
-            "source": "forward",
+            "source": "description" if fid in desc_id_set else "forward",
         }
 
+    # 路径 2：反向查询作者全部物品（仅 aggressive=True 时执行，避免 get_map_detail 过慢）
     creator = detail.get("creator") or ""
-    if series["is_series"] and creator:
+    if aggressive and series["is_series"] and creator:
         try:
             user_files = api.mirror.user_files(creator, num=50)
             items = user_files.get("items") or []
             for item in items:
                 item_id = str(item.get("id") or "")
                 item_title = item.get("title") or ""
-                if not item_id or item_id == workshop_id:
+                if not item_id or item_id == workshop_id or item_id in parts_by_id:
                     continue
-                if item_id in parts_by_id:
-                    continue
-                # 预筛：候选标题本身必须是 part 系列
                 cand_series = series_detector.detect_series(item_title)
                 if not cand_series["is_series"]:
                     continue
-                # 预筛：版本 token 必须一致（"魂斗罗Z V0.7" vs "ContraZ V0.7"）
                 if not series_detector.share_version_token(
                     series["base_name"], cand_series["base_name"]
                 ):
                     continue
-                # 语言域修正：/user-files 与 /detail 标题语言可能不同（实测 ContraZ/魂斗罗Z），
-                # 必须二次调 /detail 拿到与主标题同语言域的标题后再严格比较
+                # 语言域修正：二次调 /detail 拿同语言域标题再比较
                 try:
                     sub = api.get_detail_with_fallback(item_id)
                 except Exception:
@@ -218,21 +264,21 @@ def find_series_parts(
         except Exception as e:
             logger.warning(f"user_files lookup failed: {e}")
 
-    if not parts_by_id and series["is_series"] and not aggressive:
+    if not series["is_series"] and len(parts_by_id) <= 1:
         return _empty_series(workshop_id)
-
-    if not parts_by_id or not series["is_series"]:
-        if not series["is_series"]:
-            return _empty_series(workshop_id)
 
     parts_list = sorted(parts_by_id.values(), key=lambda p: p.get("n") or 999)
 
     total = series.get("total")
     if total is None:
         total = len(parts_list)
+    else:
+        total = max(total, len(parts_list))
 
     inferred_count = sum(1 for p in parts_list if p["source"] == "inferred")
-    forward_count = sum(1 for p in parts_list if p["source"] == "forward")
+    forward_count = sum(
+        1 for p in parts_list if p["source"] in ("forward", "description")
+    )
     reverse_count = sum(1 for p in parts_list if p["source"] == "reverse")
 
     if forward_count > 0 and series.get("total"):
@@ -245,7 +291,8 @@ def find_series_parts(
         confidence = "low"
 
     return {
-        "is_series": series["is_series"] or len(parts_list) > 1,
+        "is_series": True,
+        "is_collection": False,
         "base_name": series.get("base_name") or title,
         "total_parts": total,
         "parts": parts_list,
@@ -257,6 +304,7 @@ def find_series_parts(
 def _empty_series(workshop_id: str) -> dict[str, Any]:
     return {
         "is_series": False,
+        "is_collection": False,
         "base_name": "",
         "total_parts": None,
         "parts": [],

@@ -1,0 +1,5 @@
+requests>=2.31
+cloudscraper>=1.2.71
+beautifulsoup4>=4.12
+lxml>=5.0
+zhconv>=0.4.0

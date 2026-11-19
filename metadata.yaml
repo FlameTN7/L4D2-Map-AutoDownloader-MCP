@@ -1,0 +1,6 @@
+name: astrbot_plugin_l4d2_map
+desc: 求生之路2（L4D2）同机群服工坊地图自动搜索、战役判定、Part系列补全与异步下载插件（支持 /map 指令与 LLM 工具调用）
+help: 发送 /map help 查看所有地图指令，或直接在群里对机器人说"下死亡小镇"、"最近有什么新图"。
+version: 0.4.0
+author: flametn7
+repo: https://github.com/flametn7/l4d2-workshop-mirror
