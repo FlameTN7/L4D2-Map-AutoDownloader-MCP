@@ -1050,7 +1050,10 @@ class MapService:
             new_path = workshop_dir / sanitize_filename(item_title, item_wid)
             if new_path.is_file():
                 return new_path
-            legacy_path = workshop_dir / sanitize_filename(item_title)
+            # 兼容旧版 {workshop_id}_{title}.vpk 文件
+            legacy_path = workshop_dir / sanitize_filename(
+                item_title, item_wid, prefix_id=True
+            )
             if legacy_path.is_file():
                 return legacy_path
             return None
@@ -1346,7 +1349,10 @@ class MapService:
             return {"title": title, "status": "skipped", "reason": "no file_url"}
 
         new_path = workshop_dir / sanitize_filename(title, workshop_id)
-        legacy_path = workshop_dir / sanitize_filename(title)
+        # 兼容旧版 {workshop_id}_{title}.vpk 文件
+        legacy_path = workshop_dir / sanitize_filename(
+            title, workshop_id, prefix_id=True
+        )
         existing = new_path if new_path.is_file() else (legacy_path if legacy_path.is_file() else None)
         if existing:
             return {

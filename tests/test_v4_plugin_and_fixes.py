@@ -506,7 +506,7 @@ class TestBugFixesAndCore(unittest.TestCase):
         self.assertEqual(api2.mirror.user_files_calls, 0)
 
     def test_p1_vpk_validation_small_file_and_filename_utf8(self):
-        """P1-10 & filename: 合法小 VPK（>1KB）通过校验；超长中文名截断且带 wid 前缀。"""
+        """P1-10 & filename: 合法小 VPK（>1KB）通过校验；文件名只用地图标题并截断超长名。"""
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "small_patch.vpk"
             _make_valid_vpk(p, payload_size=2048)
@@ -520,9 +520,18 @@ class TestBugFixesAndCore(unittest.TestCase):
             self.assertFalse(ok2)
 
         long_name = sanitize_filename("超长求生之路中文地图标题" * 20, workshop_id="1880838761")
-        self.assertTrue(long_name.startswith("1880838761_"))
+        self.assertFalse(long_name.startswith("1880838761_"))
+        self.assertTrue(long_name.startswith("超长求生之路中文地图标题"))
         self.assertTrue(long_name.endswith(".vpk"))
         self.assertLessEqual(len(long_name.encode("utf-8")), 200)
+        self.assertEqual(
+            sanitize_filename("One Last Orange", workshop_id="3599997518"),
+            "One Last Orange.vpk",
+        )
+        self.assertEqual(
+            sanitize_filename("One Last Orange", "3599997518", prefix_id=True),
+            "3599997518_One Last Orange.vpk",
+        )
 
         # Downloader 显式关闭 trust_env（不吃系统代理）
         dl = Downloader(Config())
@@ -661,12 +670,12 @@ class TestAstrBotPluginJourneys(unittest.IsolatedAsyncioTestCase):
             # 4) 管理员 /map idle 移入闲置目录 + /map ban 拉黑
             ev_admin_list = AstrMessageEvent("/map list", is_admin=True, sender_id="admin1", umo="group:888")
             list_replies = [r async for r in plugin.cmd_list(ev_admin_list, "")]
-            self.assertIn("1880838761_Blood Tracks.vpk", list_replies[0])
+            self.assertIn("Blood Tracks.vpk", list_replies[0])
 
             ev_admin_idle = AstrMessageEvent("/map idle Blood Tracks", is_admin=True, sender_id="admin1", umo="group:888")
             idle_replies = [r async for r in plugin.cmd_idle(ev_admin_idle, "Blood Tracks")]
             self.assertIn("移入闲置目录", idle_replies[0])
-            self.assertTrue((idir / "1880838761_Blood Tracks.vpk").is_file())
+            self.assertTrue((idir / "Blood Tracks.vpk").is_file())
 
             ev_admin_ban = AstrMessageEvent("/map ban Blood Tracks", is_admin=True, sender_id="admin1", umo="group:888")
             ban_replies = [r async for r in plugin.cmd_ban(ev_admin_ban, "Blood Tracks")]

@@ -45,10 +45,13 @@ def _truncate_utf8(s: str, max_bytes: int) -> str:
     return encoded[:max_bytes].decode("utf-8", errors="ignore").rstrip(". _-")
 
 
-def sanitize_filename(title: str, workshop_id: str = "") -> str:
-    """净化文件名并防超长/同名冲突。
+def sanitize_filename(
+    title: str, workshop_id: str = "", *, prefix_id: bool = False
+) -> str:
+    """净化文件名并防超长；默认只用地图标题作文件名。
 
-    - 若提供 workshop_id，生成 `{workshop_id}_{title}.vpk`，彻底避免不同作者同名撞车
+    - 默认生成 `{title}.vpk`，与工坊标题一致，不带数字 ID 前缀
+    - `prefix_id=True` 仅用于兼容查找旧版 `{workshop_id}_{title}.vpk` 文件
     - 按 UTF-8 字节截断，避免 Linux ext4 255 字节文件名上限报错
     """
     raw = (title or "").strip()
@@ -61,7 +64,7 @@ def sanitize_filename(title: str, workshop_id: str = "") -> str:
         name = ""
 
     wid = str(workshop_id or "").strip()
-    if wid:
+    if prefix_id and wid:
         prefix = f"{wid}_"
         stem = prefix + _truncate_utf8(name or "map", MAX_FILENAME_UTF8_BYTES - len(prefix))
     else:
