@@ -11,6 +11,7 @@ for _proxy_var in ("ALL_PROXY", "all_proxy"):
 
 import json
 import logging
+import re
 import shutil
 import signal
 import sys
@@ -109,6 +110,15 @@ def _onebot_post(action: str, params: dict) -> dict:
     return body
 
 
+def _upload_name(filename: str) -> str:
+    """上传时去掉工坊数字 ID 前缀，让群文件名和地图标题一致。"""
+    stem = Path(filename).stem
+    m = re.match(r"^\d{6,}_(.+)$", stem)
+    if m and m.group(1).strip():
+        stem = m.group(1).strip()
+    return stem + ".vpk"
+
+
 def _stage_vpks(paths: list[str], dest_text: str) -> tuple[list[dict], list[dict]]:
     """把 workshop_dir 下的 .vpk 复制到 dest_text；只接受工坊目录内的普通 .vpk。"""
     if not dest_text:
@@ -139,7 +149,7 @@ def _stage_vpks(paths: list[str], dest_text: str) -> tuple[list[dict], list[dict
         if not src_res.is_file():
             errors.append({"path": str(raw), "error": "not-a-file"})
             continue
-        dest = dest_dir / src_res.name
+        dest = dest_dir / _upload_name(src_res.name)
         try:
             shutil.copy2(src_res, dest)
             staged.append({
