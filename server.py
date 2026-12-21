@@ -11,6 +11,7 @@ for _proxy_var in ("ALL_PROXY", "all_proxy"):
 
 import json
 import logging
+import shutil
 import signal
 import sys
 import time
@@ -202,6 +203,59 @@ def manage_server_maps(
     if act == "refresh_curated":
         return svc.refresh_curated()
     return {"error": f"unknown action: {action}"}
+
+
+@mcp.tool
+def stage_for_upload(paths: list[str] = []) -> dict:
+    """把已下载的 .vpk 复制到当前群会话工作区的上传目录，供沙盒里的会话用 qq_send 上传。"""
+    cfg, *_ = _ensure_init()
+    stage_text = os.environ.get("L4D2_STAGE_DIR", "").strip()
+    if not stage_text:
+        return {"status": "failed", "error": "L4D2_STAGE_DIR 未设置"}
+    stage_dir = Path(stage_text).expanduser()
+    if not stage_dir.is_absolute():
+        return {"status": "failed", "error": "L4D2_STAGE_DIR 必须是绝对路径"}
+    if not paths:
+        return {"status": "failed", "error": "paths 不能为空"}
+    workshop = Path(cfg.workshop_dir).resolve()
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    staged = []
+    errors = []
+    for raw in paths:
+        src = Path(str(raw)).expanduser()
+        try:
+            src_res = src.resolve(strict=True)
+        except OSError:
+            errors.append({"path": str(raw), "error": "no-file"})
+            continue
+        if src_res.suffix.lower() != ".vpk":
+            errors.append({"path": str(raw), "error": "not-a-vpk"})
+            continue
+        if not src_res.is_relative_to(workshop):
+            errors.append({"path": str(raw), "error": "outside-workshop"})
+            continue
+        if not src_res.is_file():
+            errors.append({"path": str(raw), "error": "not-a-file"})
+            continue
+        dest = stage_dir / src_res.name
+        try:
+            shutil.copy2(src_res, dest)
+            staged.append({
+                "name": dest.name,
+                "path": str(dest),
+                "size_mb": round(dest.stat().st_size / 1024 / 1024, 2),
+            })
+        except OSError as e:
+            errors.append({"path": str(raw), "error": f"copy-failed: {e}"})
+    if not staged:
+        return {"status": "failed", "errors": errors}
+    return {
+        "status": "staged",
+        "stage_dir": str(stage_dir),
+        "files": staged,
+        "errors": errors,
+        "note": "把 files[].path 直接传给 qq_send 的 files 上传；上传后不用删，下次会覆盖",
+    }
 
 
 # ------------------------------------------------------------------ #
