@@ -4,6 +4,20 @@
 
 > 同时保留 `server.py` 作为可选 MCP 兼容入口，与 AstrBot 插件共用同一套 `core/map_service.py`。
 
+## MCP 模式的后台下载与自动报告
+
+`server.py` 里的 `install_campaign` 默认 `async_mode=true`：提交下载后立即返回 `job_id`，不阻塞调用方。任务完成后自动把本次下载的 `.vpk`（含依赖）复制到上传目录，通过 OneBot v11 HTTP API 上传到群并发送完成报告。
+
+需要的环境变量：
+
+- `L4D2_ONEBOT_API`：OneBot HTTP API 地址，如 `http://172.19.0.2:3000`
+- `L4D2_ONEBOT_TOKEN`：OneBot access token（可选）
+- `L4D2_REPORT_GROUP`：报告发送的群号
+- `L4D2_ONEBOT_UPLOAD_DIR`：宿主机上的上传暂存目录（需挂载进 OneBot 容器）
+- `L4D2_ONEBOT_UPLOAD_PATH`：上述目录在 OneBot 容器里的路径
+
+没配 OneBot 时后台任务照常跑，只是不自动上传/报告；仍可用 `get_download_job` 或 `stage_for_upload` 手动处理。
+
 ## 核心亮点
 
 - **真异步下载 + 群聊主动推送**：预检通过后秒回“开始下载”，后台线程落盘完成后主动推送群聊通知（附带 **echocn 章节名** 方便直接换图，以及 **Steam 工坊订阅链接**），彻底告别 LLM 轮询与超时。

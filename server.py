@@ -14,7 +14,10 @@ import logging
 import shutil
 import signal
 import sys
+import threading
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Optional
 
@@ -80,6 +83,149 @@ def _get_service() -> MapService:
     return _service
 
 
+_report_lock = threading.Lock()
+
+
+def _onebot_post(action: str, params: dict) -> dict:
+    """调 OneBot v11 HTTP API（LLOneBot）；只用 L4D2_ONEBOT_API/TOKEN 环境变量。"""
+    api = os.environ.get("L4D2_ONEBOT_API", "").strip().rstrip("/")
+    if not api:
+        raise RuntimeError("L4D2_ONEBOT_API 未设置")
+    token = os.environ.get("L4D2_ONEBOT_TOKEN", "").strip()
+    headers = {"Content-Type": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(
+        f"{api}/{action}",
+        data=json.dumps(params, ensure_ascii=False).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(req, timeout=60) as resp:
+        body = json.loads(resp.read().decode("utf-8"))
+    if body.get("status") not in ("ok", "async") and body.get("retcode", 0) != 0:
+        raise RuntimeError(f"{action} 失败: {body.get('message') or body.get('wording') or body}")
+    return body
+
+
+def _stage_vpks(paths: list[str], dest_text: str) -> tuple[list[dict], list[dict]]:
+    """把 workshop_dir 下的 .vpk 复制到 dest_text；只接受工坊目录内的普通 .vpk。"""
+    if not dest_text:
+        return [], [{"error": "上传目录未设置"}]
+    dest_dir = Path(dest_text).expanduser()
+    if not dest_dir.is_absolute():
+        return [], [{"error": "上传目录必须是绝对路径"}]
+    if not paths:
+        return [], [{"error": "paths 不能为空"}]
+    cfg, *_ = _ensure_init()
+    workshop = Path(cfg.workshop_dir).resolve()
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    staged: list[dict] = []
+    errors: list[dict] = []
+    for raw in paths:
+        src = Path(str(raw)).expanduser()
+        try:
+            src_res = src.resolve(strict=True)
+        except OSError:
+            errors.append({"path": str(raw), "error": "no-file"})
+            continue
+        if src_res.suffix.lower() != ".vpk":
+            errors.append({"path": str(raw), "error": "not-a-vpk"})
+            continue
+        if not src_res.is_relative_to(workshop):
+            errors.append({"path": str(raw), "error": "outside-workshop"})
+            continue
+        if not src_res.is_file():
+            errors.append({"path": str(raw), "error": "not-a-file"})
+            continue
+        dest = dest_dir / src_res.name
+        try:
+            shutil.copy2(src_res, dest)
+            staged.append({
+                "name": dest.name,
+                "path": str(dest),
+                "size_mb": round(dest.stat().st_size / 1024 / 1024, 2),
+            })
+        except OSError as e:
+            errors.append({"path": str(raw), "error": f"copy-failed: {e}"})
+    return staged, errors
+
+
+def _report_completion(snapshot: dict) -> None:
+    """后台任务完成后：把 vpk 传到 QQ 群并发送结果报告；由 submit_install_plan 的完成回调调用。"""
+    api = os.environ.get("L4D2_ONEBOT_API", "").strip()
+    group_text = os.environ.get("L4D2_REPORT_GROUP", "").strip()
+    if not api or not group_text:
+        logger.info("跳过自动报告：L4D2_ONEBOT_API 或 L4D2_REPORT_GROUP 未设置")
+        return
+    try:
+        group = int(group_text)
+    except ValueError:
+        logger.warning("跳过自动报告：L4D2_REPORT_GROUP 不是群号: %s", group_text)
+        return
+    status = snapshot.get("status")
+    result = snapshot.get("result") or {}
+    main = result.get("main") or {}
+    title = main.get("title") or snapshot.get("title") or "未知地图"
+    wid = main.get("id") or snapshot.get("workshop_id") or "?"
+    lines: list[str] = []
+    try:
+        with _report_lock:
+            if status == "error":
+                lines = [
+                    "L4D2 地图下载失败",
+                    f"地图：{title}（工坊 {wid}）",
+                    f"错误：{snapshot.get('error') or '未知错误'}",
+                ]
+            elif result:
+                ok = result.get("status") == "done"
+                lines = [
+                    "L4D2 地图下载完成" if ok else "L4D2 地图下载失败",
+                    f"地图：{title}（工坊 {wid}）",
+                    f"结果：{result.get('status') or 'unknown'}",
+                ]
+                size = main.get("size_mb") or result.get("total_size_mb")
+                if size is not None:
+                    lines.append(f"大小：{size} MB")
+                paths = result.get("all_saved_paths") or []
+                upload_dir = os.environ.get("L4D2_ONEBOT_UPLOAD_DIR", "").strip()
+                upload_path = os.environ.get("L4D2_ONEBOT_UPLOAD_PATH", "").strip()
+                if paths and upload_dir and upload_path:
+                    upload_dir_path = Path(upload_dir).expanduser()
+                    if upload_dir_path.is_dir():
+                        for old in upload_dir_path.glob("*.vpk"):
+                            try:
+                                old.unlink()
+                            except OSError:
+                                pass
+                    staged, errors = _stage_vpks(paths, upload_dir)
+                    for err in errors:
+                        lines.append(f"文件处理失败：{err}")
+                    for item in staged:
+                        container_file = f"{upload_path.rstrip('/')}/{item['name']}"
+                        try:
+                            _onebot_post("upload_group_file", {
+                                "group_id": group,
+                                "file": container_file,
+                                "name": item["name"],
+                            })
+                            lines.append(f"已上传：{item['name']}（{item['size_mb']} MB）")
+                        except Exception as e:
+                            lines.append(f"上传失败：{item['name']}：{e}")
+                elif paths:
+                    lines.append(f"待上传文件 {len(paths)} 个（自动上传未配置）")
+                if result.get("missing"):
+                    lines.append("缺少：" + "、".join(str(x) for x in result.get("missing")[:5]))
+            else:
+                lines = ["L4D2 地图下载结束", f"地图：{title}（工坊 {wid}）", f"状态：{status}"]
+            text = "\n".join(lines)
+            _onebot_post("send_group_msg", {"group_id": group, "message": text})
+            logger.info("已发送下载完成报告 group=%s job=%s", group, snapshot.get("job_id"))
+    except Exception as e:
+        logger.exception("自动发送下载报告失败: %s", e)
+
+
 class _NoopMCP:
     def tool(self, fn):
         return fn
@@ -98,9 +244,9 @@ def install_campaign(
     force: bool = False,
     auto_parts: bool = True,
     strict: bool = True,
-    async_mode: bool = False,
+    async_mode: bool = True,
 ) -> dict:
-    """一站式下载：识别 → 资格预检 → 战役判定 → Part/依赖解析 → 下载 → 更新去重。"""
+    """一站式下载：识别 → 资格预检 → 战役判定 → Part/依赖解析 → 下载 → 更新去重。默认异步，完成后自动上传并报告到群。"""
     svc = _get_service()
     prep = svc.prepare_install(
         workshop_id=workshop_id,
@@ -114,7 +260,7 @@ def install_campaign(
         return prep
     plan = prep["plan"]
     if async_mode:
-        job_id, is_new = svc.submit_install_plan(plan)
+        job_id, is_new = svc.submit_install_plan(plan, on_complete=_report_completion)
         return {
             "status": "queued" if is_new else "running",
             "eligibility": "allowed",
@@ -128,7 +274,7 @@ def install_campaign(
                 "status": "queued" if is_new else "running",
             },
             "suggested_action": "download_in_progress",
-            "note": "任务已在后台执行，用 get_download_job(job_id=..., wait_seconds=15) 查询进度",
+            "note": "任务已在后台执行，完成后会自动上传 vpk 并发送报告到群，不需要轮询",
         }
     return svc.execute_install_plan(plan)
 
@@ -207,51 +353,14 @@ def manage_server_maps(
 
 @mcp.tool
 def stage_for_upload(paths: list[str] = []) -> dict:
-    """把已下载的 .vpk 复制到当前群会话工作区的上传目录，供沙盒里的会话用 qq_send 上传。"""
-    cfg, *_ = _ensure_init()
+    """把已下载的 .vpk 复制到当前群会话工作区的上传目录，供沙盒里的会话用 qq_send 手动补传。"""
     stage_text = os.environ.get("L4D2_STAGE_DIR", "").strip()
-    if not stage_text:
-        return {"status": "failed", "error": "L4D2_STAGE_DIR 未设置"}
-    stage_dir = Path(stage_text).expanduser()
-    if not stage_dir.is_absolute():
-        return {"status": "failed", "error": "L4D2_STAGE_DIR 必须是绝对路径"}
-    if not paths:
-        return {"status": "failed", "error": "paths 不能为空"}
-    workshop = Path(cfg.workshop_dir).resolve()
-    stage_dir.mkdir(parents=True, exist_ok=True)
-    staged = []
-    errors = []
-    for raw in paths:
-        src = Path(str(raw)).expanduser()
-        try:
-            src_res = src.resolve(strict=True)
-        except OSError:
-            errors.append({"path": str(raw), "error": "no-file"})
-            continue
-        if src_res.suffix.lower() != ".vpk":
-            errors.append({"path": str(raw), "error": "not-a-vpk"})
-            continue
-        if not src_res.is_relative_to(workshop):
-            errors.append({"path": str(raw), "error": "outside-workshop"})
-            continue
-        if not src_res.is_file():
-            errors.append({"path": str(raw), "error": "not-a-file"})
-            continue
-        dest = stage_dir / src_res.name
-        try:
-            shutil.copy2(src_res, dest)
-            staged.append({
-                "name": dest.name,
-                "path": str(dest),
-                "size_mb": round(dest.stat().st_size / 1024 / 1024, 2),
-            })
-        except OSError as e:
-            errors.append({"path": str(raw), "error": f"copy-failed: {e}"})
+    staged, errors = _stage_vpks(paths, stage_text)
     if not staged:
         return {"status": "failed", "errors": errors}
     return {
         "status": "staged",
-        "stage_dir": str(stage_dir),
+        "stage_dir": str(Path(stage_text).expanduser()),
         "files": staged,
         "errors": errors,
         "note": "把 files[].path 直接传给 qq_send 的 files 上传；上传后不用删，下次会覆盖",
